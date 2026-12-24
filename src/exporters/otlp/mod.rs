@@ -53,6 +53,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 #[serde(rename_all = "lowercase")]
 pub enum CompressionEncoding {
     Gzip,
+    Zstd,
     None,
 }
 
@@ -285,17 +286,23 @@ mod tests {
                 .add_service(
                     TraceServiceServer::new(self.clone())
                         .accept_compressed(CompressionEncoding::Gzip)
-                        .send_compressed(CompressionEncoding::Gzip),
+                        .accept_compressed(CompressionEncoding::Zstd)
+                        .send_compressed(CompressionEncoding::Gzip)
+                        .send_compressed(CompressionEncoding::Zstd),
                 )
                 .add_service(
                     MetricsServiceServer::new(self.clone())
                         .accept_compressed(CompressionEncoding::Gzip)
-                        .send_compressed(CompressionEncoding::Gzip),
+                        .accept_compressed(CompressionEncoding::Zstd)
+                        .send_compressed(CompressionEncoding::Gzip)
+                        .send_compressed(CompressionEncoding::Zstd),
                 )
                 .add_service(
                     LogsServiceServer::new(self.clone())
                         .accept_compressed(CompressionEncoding::Gzip)
-                        .send_compressed(CompressionEncoding::Gzip),
+                        .accept_compressed(CompressionEncoding::Zstd)
+                        .send_compressed(CompressionEncoding::Gzip)
+                        .send_compressed(CompressionEncoding::Zstd),
                 )
                 .serve_with_incoming_shutdown(incoming_connections, async move {
                     match shut_rx.await {
@@ -319,17 +326,23 @@ mod tests {
                 .add_service(
                     TraceServiceServer::new(self.clone())
                         .accept_compressed(CompressionEncoding::Gzip)
-                        .send_compressed(CompressionEncoding::Gzip),
+                        .accept_compressed(CompressionEncoding::Zstd)
+                        .send_compressed(CompressionEncoding::Gzip)
+                        .send_compressed(CompressionEncoding::Zstd),
                 )
                 .add_service(
                     MetricsServiceServer::new(self.clone())
                         .accept_compressed(CompressionEncoding::Gzip)
-                        .send_compressed(CompressionEncoding::Gzip),
+                        .accept_compressed(CompressionEncoding::Zstd)
+                        .send_compressed(CompressionEncoding::Gzip)
+                        .send_compressed(CompressionEncoding::Zstd),
                 )
                 .add_service(
                     LogsServiceServer::new(self.clone())
                         .accept_compressed(CompressionEncoding::Gzip)
-                        .send_compressed(CompressionEncoding::Gzip),
+                        .accept_compressed(CompressionEncoding::Zstd)
+                        .send_compressed(CompressionEncoding::Gzip)
+                        .send_compressed(CompressionEncoding::Zstd),
                 )
                 .serve_with_incoming_shutdown(incoming_connections, async move {
                     match shut_rx.await {
@@ -1393,6 +1406,109 @@ mod tests {
     ) -> Result<LogsServiceClient<Channel>, Box<dyn Error + Send + Sync + 'static>> {
         let e = format!("http://{}", endpoint);
         Ok(LogsServiceClient::connect(e).await?)
+    }
+
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn send_otlp_trace_request_zstd_grpc() {
+        init_crypto();
+
+        let (shut_tx, shut_rx) = oneshot::channel::<()>();
+        let socket_addr: SocketAddr = "[::1]:0".parse().expect("invalid port");
+        let tcp_listener = tokio::net::TcpListener::bind(socket_addr).await.unwrap();
+        let port = tcp_listener.local_addr().unwrap().port();
+        let (server_tx, mut server_rx) = tokio::sync::mpsc::channel(1);
+        let mock = MockOTLPService::new(Some(server_tx), false).await;
+        let requests = mock.trace_requests.clone();
+        spawn(async move { mock.serve(tcp_listener, shut_rx).await });
+
+        let (trace_btx, trace_brx) = bounded::<Vec<topology::payload::Message<ResourceSpans>>>(1);
+        let traces_config = trace_config_builder(
+            Endpoint::Base(format!("http://[::1]:{}", port)),
+            Protocol::Grpc,
+        )
+        .with_compression_encoding(otlp::CompressionEncoding::Zstd);
+
+        let (mut flush_pipeline_tx, mut flush_pipeline_sub) = FlushBroadcast::new().into_parts();
+        let mut traces = otlp::exporter::build_traces_exporter(
+            traces_config,
+            trace_brx,
+            Some(flush_pipeline_sub.subscribe()),
+            None,
+        )
+        .unwrap();
+
+        let cancel_token = CancellationToken::new();
+        let shut_token = cancel_token.clone();
+        let jh = spawn(async move { traces.start(shut_token).await });
+
+        let res = trace_btx
+            .send(vec![topology::payload::Message {
+                metadata: None,
+                request_context: None,
+                payload: FakeOTLP::trace_service_request().resource_spans,
+            }])
+            .await;
+        assert!(&res.is_ok());
+        flush_pipeline_tx.broadcast(None).await.unwrap();
+
+        if tokio::time::timeout(Duration::from_secs(5), server_rx.recv())
+            .await
+            .is_err()
+        {
+            panic!("Did not receive zstd gRPC request before 5 second timeout!");
+        }
+        drop(trace_btx);
+        let _ = join!(jh);
+        cancel_token.cancel();
+
+        let mut trace_requests = requests.lock().unwrap();
+        assert_eq!(trace_requests.len(), 1);
+        let req = trace_requests.pop().unwrap();
+        assert_eq!(req.metadata().get("grpc-encoding").unwrap(), "zstd");
+        let inner = req.into_inner();
+        assert_eq!(
+            inner.resource_spans[0].scope_spans[0].spans[0].trace_id,
+            vec![1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+        );
+        shut_tx.send(()).unwrap();
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn http_protocol_traces_zstd() {
+        init_crypto();
+        let server = MockServer::start();
+
+        let resp = ExportTraceServiceResponse::default();
+        let mut resp_buf = BytesMut::with_capacity(1024);
+        resp.encode(&mut resp_buf).unwrap();
+        let resp_zstd =
+            zstd::stream::encode_all(&resp_buf[..], zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
+
+        let mut zstd_mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/traces")
+                .header("content-encoding", "zstd");
+            then.status(200)
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "zstd")
+                .body(resp_zstd);
+        });
+
+        let (trace_btx, trace_brx) = bounded::<Vec<topology::payload::Message<ResourceSpans>>>(100);
+        let traces_config = trace_config_builder(
+            Endpoint::Base(format!("http://127.0.0.1:{}", server.port())),
+            Protocol::Http,
+        )
+        .with_compression_encoding(otlp::CompressionEncoding::Zstd);
+
+        let otlp_res = otlp::exporter::build_traces_exporter(traces_config, trace_brx, None, None);
+        assert!(otlp_res.is_ok());
+
+        let res = send_test_traces_msgs_and_stop(otlp_res.unwrap(), trace_btx, 1).await;
+        assert_ok!(res);
+
+        zstd_mock.assert_hits(1);
+        zstd_mock.delete();
     }
 
     fn trace_config_builder(endpoint: Endpoint, protocol: Protocol) -> OTLPExporterConfig {

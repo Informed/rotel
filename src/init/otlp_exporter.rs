@@ -735,12 +735,28 @@ mod tests {
             exporter_config(CompressionEncoding::Gzip).compression,
             CompressionEncoding::Gzip
         );
+        assert_eq!(
+            exporter_config(CompressionEncoding::Zstd).compression,
+            CompressionEncoding::Zstd
+        );
+    }
+
+    #[test]
+    fn compression_zstd_parsing() {
+        use clap::ValueEnum;
+        assert_eq!(
+            CompressionEncoding::from_str("zstd", true).unwrap(),
+            CompressionEncoding::Zstd
+        );
+        let deserialized: CompressionEncoding = serde_json::from_str("\"zstd\"").unwrap();
+        assert_eq!(deserialized, CompressionEncoding::Zstd);
     }
 
     #[test]
     fn per_signal_compression_overrides_base() {
         let args = OTLPExporterArgs {
             otlp_exporter_traces_compression: Some(CompressionEncoding::None),
+            otlp_exporter_logs_compression: Some(CompressionEncoding::Zstd),
             ..Default::default()
         };
         assert_eq!(
@@ -754,7 +770,7 @@ mod tests {
         );
         assert_eq!(
             build_logs_config(args).compression,
-            CompressionEncoding::Gzip
+            CompressionEncoding::Zstd
         );
     }
 }

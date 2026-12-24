@@ -154,18 +154,36 @@ where
             Ok(resp) => {
                 let (head, mut body) = resp.into_parts();
 
-                let encoding = match head.headers.get(CONTENT_ENCODING) {
-                    None => ContentEncoding::None,
-                    Some(v) => match TryFrom::try_from(v) {
-                        Ok(ce) => ce,
-                        Err(e) => return Err(e),
-                    },
+                let encoding = if self.protocol == Protocol::Grpc {
+                    match head.headers.get("grpc-encoding") {
+                        None => match head.headers.get(CONTENT_ENCODING) {
+                            None => ContentEncoding::None,
+                            Some(v) => match TryFrom::try_from(v) {
+                                Ok(ce) => ce,
+                                Err(e) => return Err(e),
+                            },
+                        },
+                        Some(v) if v == "identity" => ContentEncoding::None,
+                        Some(v) => match TryFrom::try_from(v) {
+                            Ok(ce) => ce,
+                            Err(e) => return Err(e),
+                        },
+                    }
+                } else {
+                    match head.headers.get(CONTENT_ENCODING) {
+                        None => ContentEncoding::None,
+                        Some(v) => match TryFrom::try_from(v) {
+                            Ok(ce) => ce,
+                            Err(e) => return Err(e),
+                        },
+                    }
                 };
 
                 // gRPC has stricter encoding validation
                 if self.protocol == Protocol::Grpc
                     && encoding != ContentEncoding::None
                     && encoding != ContentEncoding::Gzip
+                    && encoding != ContentEncoding::Zstd
                 {
                     return Err(format!("unsupported content encoding: {:?}", encoding).into());
                 }

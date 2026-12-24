@@ -47,10 +47,9 @@ impl<T> ResponseDecode<T> for GrpcDecoder<T>
 where
     T: prost::Message + Default,
 {
-    fn decode(&self, body: Bytes, _encoding: ContentEncoding) -> Result<T, BoxError> {
+    fn decode(&self, body: Bytes, encoding: ContentEncoding) -> Result<T, BoxError> {
         let body_len = body.len();
-        // For gRPC, we don't use the ContentEncoding parameter since compression is handled in the gRPC framing
-        grpc_codec::grpc_decode_body::<T>(body, self.send_failed.clone(), body_len as u64)
+        grpc_codec::grpc_decode_body::<T>(body, encoding, self.send_failed.clone(), body_len as u64)
             .map_err(|e| e.into())
     }
 }
@@ -79,15 +78,9 @@ where
     T: prost::Message + Default,
 {
     fn decode(&self, body: Bytes, encoding: ContentEncoding) -> Result<T, BoxError> {
-        let compressed = encoding == ContentEncoding::Gzip;
         let body_len = body.len();
-        http_codec::http_decode_body::<T>(
-            body,
-            compressed,
-            self.send_failed.clone(),
-            body_len as u64,
-        )
-        .map_err(|e| e.into())
+        http_codec::http_decode_body::<T>(body, encoding, self.send_failed.clone(), body_len as u64)
+            .map_err(|e| e.into())
     }
 }
 
