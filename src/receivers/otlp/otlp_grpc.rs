@@ -128,7 +128,9 @@ impl OTLPGrpcServer {
         if self.traces_output.is_some() {
             let mut trace_svc = TraceServiceServer::new(svc.clone())
                 .accept_compressed(CompressionEncoding::Gzip)
-                .send_compressed(CompressionEncoding::Gzip);
+                .accept_compressed(CompressionEncoding::Zstd)
+                .send_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Zstd);
             if let Some(max_recv_msg_size_mib) = self.max_recv_msg_size_mib {
                 trace_svc =
                     trace_svc.max_decoding_message_size(max_recv_msg_size_mib * 1024 * 1024);
@@ -139,7 +141,9 @@ impl OTLPGrpcServer {
         if self.metrics_output.is_some() {
             let mut metric_svc = MetricsServiceServer::new(svc.clone())
                 .accept_compressed(CompressionEncoding::Gzip)
-                .send_compressed(CompressionEncoding::Gzip);
+                .accept_compressed(CompressionEncoding::Zstd)
+                .send_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Zstd);
             if let Some(max_recv_msg_size_mib) = self.max_recv_msg_size_mib {
                 metric_svc =
                     metric_svc.max_decoding_message_size(max_recv_msg_size_mib * 1024 * 1024);
@@ -154,7 +158,9 @@ impl OTLPGrpcServer {
         if self.logs_output.is_some() {
             let mut logs_svc = LogsServiceServer::new(svc.clone())
                 .accept_compressed(CompressionEncoding::Gzip)
-                .send_compressed(CompressionEncoding::Gzip);
+                .accept_compressed(CompressionEncoding::Zstd)
+                .send_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Zstd);
             if let Some(max_recv_msg_size_mib) = self.max_recv_msg_size_mib {
                 logs_svc = logs_svc.max_decoding_message_size(max_recv_msg_size_mib * 1024 * 1024);
             }
@@ -1009,5 +1015,47 @@ mod tests {
                 assert_eq!(h.get("my-custom-header"), Some(&"test-value".to_string()));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn zstd_compressed_trace_grpc() {
+        let (trace_in_tx, mut trace_rx) = bounded::<Message<ResourceSpans>>(10);
+        let trace_output = OTLPOutput::new(trace_in_tx);
+        let cancel = CancellationToken::new();
+
+        let listener = Listener::listen_async("[::1]:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        let srv = OTLPGrpcServer::builder()
+            .with_traces_output(Some(trace_output))
+            .build();
+        let addr = listener.bound_address().unwrap();
+        let cancel_token = cancel.clone();
+        let srv_fut = async move { srv.serve(listener, cancel_token).await };
+        tokio::pin!(srv_fut);
+
+        let req = FakeOTLP::trace_service_request_with_spans(1, 5);
+        let send_fut = async move {
+            let mut client = TraceServiceClient::connect(format!("http://{}", addr))
+                .await
+                .unwrap()
+                .send_compressed(tonic::codec::CompressionEncoding::Zstd)
+                .accept_compressed(tonic::codec::CompressionEncoding::Zstd);
+            client.export(req).await
+        };
+
+        tokio::select! {
+            _ = &mut srv_fut => {},
+            msg = send_fut => {
+                assert_ok!(msg);
+                cancel.cancel();
+            }
+        }
+        srv_fut.await.unwrap();
+
+        let msg = trace_rx.next().await.unwrap();
+        assert_eq!(1, msg.len());
+        assert_eq!(5, msg.payload[0].scope_spans[0].spans.len());
     }
 }

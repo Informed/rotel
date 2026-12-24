@@ -17,7 +17,7 @@ tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 tracing-log = "0.2.0"
 tracing-bunyan-formatter = "0.3.10"
 tracing-appender = "0.2.3"
-tonic = { version = "0.14", features = ["gzip"] }
+tonic = { version = "0.14", features = ["gzip", "zstd"] }
 # opentelemetry_sdk 0.32.1 includes the 32-bit ARM AtomicU64/portable-atomic fix (PR #3345, merged 2026-02-06)
 opentelemetry = "0.32.0"
 opentelemetry_sdk = "0.32.1"
@@ -29,6 +29,7 @@ hyper-util = { version = "0.1", features = ["full"] }
 hyper = { version = "1", features = ["full"] }
 prost = "0.14"
 flate2 = { version = "1.0", features = ["zlib-ng"], default-features = false }
+zstd = "0.13"
 futures = "0.3.31"
 daemonize = { git = "https://github.com/mheffner/daemonize", branch = "passy-pr54" }
 humantime = "2.1.0"
@@ -40,6 +41,7 @@ tower-http = { version = "0.6.2", features = [
     "limit",
     "trace",
     "compression-gzip",
+    "compression-zstd",
     "validate-request",
 ] }
 url = "2.5.4"
@@ -116,6 +118,7 @@ rdkafka = { version = "0.38", features = [
 ] }
 tonic = { version = "0.14", features = [
     "gzip",
+    "zstd",
     "tls-aws-lc",
 ] } # TLS used to test exporter TLS
 test-log = "0.2.19"

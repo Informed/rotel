@@ -155,11 +155,17 @@ fn get_request_builder_config(
             headermap.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
             headermap.insert(
                 "grpc-accept-encoding",
-                HeaderValue::from_static("gzip,identity"),
+                HeaderValue::from_static("gzip,zstd,identity"),
             );
             headermap.insert("Te", HeaderValue::from_static("trailers"));
-            if config.compression == CompressionEncoding::Gzip {
-                headermap.insert("grpc-encoding", HeaderValue::from_static("gzip"));
+            match config.compression {
+                CompressionEncoding::Gzip => {
+                    headermap.insert("grpc-encoding", HeaderValue::from_static("gzip"));
+                }
+                CompressionEncoding::Zstd => {
+                    headermap.insert("grpc-encoding", HeaderValue::from_static("zstd"));
+                }
+                CompressionEncoding::None => {}
             }
         }
         Protocol::Http => {
@@ -167,13 +173,19 @@ fn get_request_builder_config(
                 CONTENT_TYPE,
                 HeaderValue::from_static("application/x-protobuf"),
             );
-            if config.compression == CompressionEncoding::Gzip {
-                headermap.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            match config.compression {
+                CompressionEncoding::Gzip => {
+                    headermap.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                }
+                CompressionEncoding::Zstd => {
+                    headermap.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+                }
+                CompressionEncoding::None => {}
             }
         }
     }
 
-    headermap.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+    headermap.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, zstd"));
     headermap.insert(
         USER_AGENT,
         HeaderValue::from_static("Rotel Rust/1.84.1 hyper/1.52.0"),
@@ -272,10 +284,9 @@ impl<T: prost::Message> RequestBuilder<T> {
     /// # Returns
     /// * `Result<Request<Full<Bytes>>, Box<dyn Error>>`
     fn new_request(&self, message: T) -> Result<Request<Full<Bytes>>, Box<dyn Error>> {
-        let compress = self.config.compression == CompressionEncoding::Gzip;
         let body = match self.config.protocol {
-            Protocol::Grpc => grpc_encode_body(message, compress),
-            Protocol::Http => http_encode_body(message, compress),
+            Protocol::Grpc => grpc_encode_body(message, &self.config.compression),
+            Protocol::Http => http_encode_body(message, &self.config.compression),
         }?;
 
         self.request_from_bytes(body)
@@ -503,6 +514,10 @@ mod test {
     async fn test_grpc_compression() {
         let (headers, body, raw) = encode_with_compression(Grpc, CompressionEncoding::None).await;
         assert!(headers.get("grpc-encoding").is_none());
+        assert_eq!(
+            headers.get("grpc-accept-encoding").unwrap(),
+            "gzip,zstd,identity"
+        );
         assert_eq!(body[0], 0, "gRPC compressed flag should be unset");
         assert_eq!(&body[5..], &raw[..]);
 
@@ -511,17 +526,35 @@ mod test {
         assert_eq!(body[0], 1, "gRPC compressed flag should be set");
         assert_eq!(&body[5..7], &[0x1f, 0x8b]);
         assert_ne!(&body[5..], &raw[..]);
+
+        let (headers, body, raw) = encode_with_compression(Grpc, CompressionEncoding::Zstd).await;
+        assert_eq!(headers.get("grpc-encoding").unwrap(), "zstd");
+        assert_eq!(body[0], 1, "gRPC compressed flag should be set");
+        let frame_len = u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize;
+        assert_eq!(frame_len, body.len() - 5);
+        assert_eq!(&body[5..9], &[0x28, 0xb5, 0x2f, 0xfd]);
+        assert_ne!(&body[5..], &raw[..]);
+        let decoded = zstd::stream::decode_all(&body[5..]).unwrap();
+        assert_eq!(decoded, raw);
     }
 
     #[tokio::test]
     async fn test_http_compression() {
         let (headers, body, raw) = encode_with_compression(Http, CompressionEncoding::None).await;
         assert!(headers.get(CONTENT_ENCODING).is_none());
+        assert_eq!(headers.get(ACCEPT_ENCODING).unwrap(), "gzip, zstd");
         assert_eq!(&body[..], &raw[..]);
 
         let (headers, body, raw) = encode_with_compression(Http, CompressionEncoding::Gzip).await;
         assert_eq!(headers.get(CONTENT_ENCODING).unwrap(), "gzip");
         assert_eq!(&body[..2], &[0x1f, 0x8b]);
         assert_ne!(&body[..], &raw[..]);
+
+        let (headers, body, raw) = encode_with_compression(Http, CompressionEncoding::Zstd).await;
+        assert_eq!(headers.get(CONTENT_ENCODING).unwrap(), "zstd");
+        assert_eq!(&body[..4], &[0x28, 0xb5, 0x2f, 0xfd]);
+        assert_ne!(&body[..], &raw[..]);
+        let decoded = zstd::stream::decode_all(&body[..]).unwrap();
+        assert_eq!(decoded, raw);
     }
 }
