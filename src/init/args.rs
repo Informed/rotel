@@ -27,6 +27,7 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 
 use super::awsemf_exporter::AwsEmfExporterArgs;
+use super::firehose_exporter::FirehoseExporterArgs;
 
 #[derive(Debug, Args, Clone)]
 pub struct AgentRun {
@@ -182,6 +183,9 @@ pub struct AgentRun {
     pub aws_emf_exporter: AwsEmfExporterArgs,
 
     #[command(flatten)]
+    pub firehose_exporter: FirehoseExporterArgs,
+
+    #[command(flatten)]
     #[cfg(feature = "rdkafka")]
     pub kafka_exporter: KafkaExporterArgs,
 
@@ -238,6 +242,7 @@ impl Default for AgentRun {
             clickhouse_exporter: ClickhouseExporterArgs::default(),
             aws_xray_exporter: XRayExporterArgs::default(),
             aws_emf_exporter: AwsEmfExporterArgs::default(),
+            firehose_exporter: FirehoseExporterArgs::default(),
             #[cfg(feature = "prometheus")]
             prometheus_endpoint: "127.0.0.1:9090".parse().unwrap(),
             #[cfg(feature = "rdkafka")]
@@ -298,6 +303,8 @@ pub enum Exporter {
 
     #[clap(name = "awsemf")]
     AwsEmf,
+
+    Firehose,
 
     #[cfg(feature = "rdkafka")]
     Kafka,

@@ -88,7 +88,17 @@ pub fn http_encode_body<T>(
 where
     T: prost::Message,
 {
-    let mut uncompressed = BytesMut::with_capacity(1024);
+    http_encode_body_ref(&msg, compression)
+}
+
+pub fn http_encode_body_ref<T>(
+    msg: &T,
+    compression: &CompressionEncoding,
+) -> Result<Bytes, Box<dyn std::error::Error>>
+where
+    T: prost::Message,
+{
+    let mut uncompressed = BytesMut::with_capacity(msg.encoded_len());
 
     msg.encode(&mut uncompressed).unwrap();
 

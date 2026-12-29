@@ -34,7 +34,7 @@ pub(crate) mod errors;
 
 mod client;
 mod grpc_codec;
-mod http_codec;
+pub(crate) mod http_codec;
 pub mod signer;
 
 use crate::exporters::http::retry::RetryConfig;

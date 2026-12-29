@@ -1,6 +1,7 @@
 use crate::exporters::awsemf::AwsEmfExporterConfigBuilder;
 use crate::exporters::clickhouse::ClickhouseExporterConfigBuilder;
 use crate::exporters::datadog::DatadogExporterConfigBuilder;
+use crate::exporters::firehose::FirehoseExporterConfigBuilder;
 #[cfg(feature = "rdkafka")]
 use crate::exporters::kafka::KafkaExporterConfig;
 use crate::exporters::otlp::Endpoint;
@@ -12,6 +13,7 @@ use crate::init::clickhouse_exporter::ClickhouseExporterArgs;
 use crate::init::datadog_exporter::DatadogExporterArgs;
 #[cfg(feature = "file_exporter")]
 use crate::init::file_exporter::FileExporterArgs;
+use crate::init::firehose_exporter::FirehoseExporterArgs;
 #[cfg(feature = "rdkafka")]
 use crate::init::kafka_exporter::KafkaExporterArgs;
 use crate::init::otlp_exporter::{
@@ -121,6 +123,9 @@ impl ExporterConfigs {
                 ExporterConfig::Awsemf(config) => {
                     config.set_indefinite_retry();
                 }
+                ExporterConfig::Firehose(config) => {
+                    config.set_indefinite_retry();
+                }
                 ExporterConfig::Clickhouse(config) => {
                     config.set_indefinite_retry();
                 }
@@ -139,6 +144,7 @@ pub(crate) enum ExporterArgs {
     Clickhouse(ClickhouseExporterArgs),
     Xray(XRayExporterArgs),
     Awsemf(AwsEmfExporterArgs),
+    Firehose(FirehoseExporterArgs),
     #[cfg(feature = "rdkafka")]
     Kafka(KafkaExporterArgs),
     #[cfg(feature = "file_exporter")]
@@ -180,6 +186,7 @@ pub(crate) enum ExporterConfig {
     Clickhouse(ClickhouseExporterConfigBuilder),
     Xray(XRayExporterConfigBuilder),
     Awsemf(AwsEmfExporterConfigBuilder),
+    Firehose(FirehoseExporterConfigBuilder),
     #[cfg(feature = "rdkafka")]
     Kafka(KafkaExporterConfig),
     #[cfg(feature = "file_exporter")]
@@ -195,6 +202,7 @@ impl ExporterConfig {
             ExporterConfig::Clickhouse(_) => "clickhouse",
             ExporterConfig::Xray(_) => "awsxray",
             ExporterConfig::Awsemf(_) => "awsemf",
+            ExporterConfig::Firehose(_) => "firehose",
             #[cfg(feature = "rdkafka")]
             ExporterConfig::Kafka(_) => "kafka",
             #[cfg(feature = "file_exporter")]
@@ -411,6 +419,33 @@ impl TryIntoConfig for ExporterArgs {
 
                 Ok(ExporterConfig::Awsemf(builder))
             }
+            ExporterArgs::Firehose(fh) => {
+                let stream_name = fh
+                    .stream_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("must specify a Firehose exporter stream name (--firehose-exporter-stream-name / ROTEL_FIREHOSE_EXPORTER_STREAM_NAME)")?
+                    .to_string();
+
+                let mut builder = FirehoseExporterConfigBuilder::new(
+                    stream_name,
+                    fh.resolve_region(),
+                    fh.compression.clone(),
+                    fh.retry.build_retry_config(global_retry),
+                );
+
+                if let Some(endpoint) = fh
+                    .endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    builder = builder.with_endpoint(endpoint.to_string());
+                }
+
+                Ok(ExporterConfig::Firehose(builder))
+            }
             #[cfg(feature = "rdkafka")]
             ExporterArgs::Kafka(k) => {
                 if k.brokers.is_empty() {
@@ -626,6 +661,14 @@ fn args_from_env_prefix(exporter_type: &str, prefix: &str) -> Result<ExporterArg
 
             Ok(ExporterArgs::Awsemf(args))
         }
+        "firehose" => {
+            let args: FirehoseExporterArgs = match figment.extract() {
+                Ok(args) => args,
+                Err(e) => return Err(format!("failed to parse Firehose config: {}", e).into()),
+            };
+
+            Ok(ExporterArgs::Firehose(args))
+        }
         #[cfg(feature = "rdkafka")]
         "kafka" => {
             let args: KafkaExporterArgs = match figment.extract() {
@@ -737,6 +780,29 @@ fn get_single_exporter_config(
             let args = ExporterArgs::Awsemf(config.aws_emf_exporter.clone());
             cfg.metrics.push(args.try_into_config(
                 PipelineType::Metrics,
+                &config.exporter_retry,
+                environment,
+            )?);
+        }
+        Exporter::Firehose => {
+            let args = ExporterArgs::Firehose(config.firehose_exporter.clone());
+            cfg.traces.push(args.try_into_config(
+                PipelineType::Traces,
+                &config.exporter_retry,
+                environment,
+            )?);
+            cfg.metrics.push(args.try_into_config(
+                PipelineType::Metrics,
+                &config.exporter_retry,
+                environment,
+            )?);
+            cfg.logs.push(args.try_into_config(
+                PipelineType::Logs,
+                &config.exporter_retry,
+                environment,
+            )?);
+            cfg.internal_metrics.push(args.try_into_config(
+                PipelineType::InternalMetrics,
                 &config.exporter_retry,
                 environment,
             )?);
@@ -1290,6 +1356,122 @@ mod tests {
                 assert_eq!(Duration::from_secs(300), ch.retry_config().max_elapsed_time);
             }
             _ => panic!("Expected Clickhouse exporter"),
+        }
+    }
+
+    #[test]
+    fn test_firehose_single_exporter_requires_stream_name() {
+        let config = AgentRun {
+            exporter: Some(Exporter::Firehose),
+            ..AgentRun::default()
+        };
+
+        let result = get_exporters_config(&config, "production");
+        match result {
+            Ok(_) => panic!("expected error when stream name is missing"),
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("must specify a Firehose exporter stream name")
+            ),
+        }
+    }
+
+    #[test]
+    fn test_firehose_region_fallback_and_defaults() {
+        let mut env_manager = EnvManager::new();
+        env_manager.remove_var("AWS_REGION");
+        env_manager.remove_var("AWS_DEFAULT_REGION");
+
+        let mut config = AgentRun {
+            exporter: Some(Exporter::Firehose),
+            ..AgentRun::default()
+        };
+        config.firehose_exporter.stream_name = Some("my-otel-stream".to_string());
+
+        // Fallback to us-west-2 when neither AWS_REGION nor AWS_DEFAULT_REGION is set
+        let exporters = get_exporters_config(&config, "production").unwrap();
+        assert_eq!(exporters.traces.len(), 1);
+        assert_eq!(exporters.metrics.len(), 1);
+        assert_eq!(exporters.logs.len(), 1);
+        assert_eq!(exporters.internal_metrics.len(), 1);
+        match &exporters.traces[0] {
+            ExporterConfig::Firehose(fh) => {
+                assert_eq!(fh.config().stream_name, "my-otel-stream");
+                assert_eq!(fh.config().region.to_string(), "us-west-2");
+                assert_eq!(
+                    fh.config().resolved_endpoint(),
+                    "https://firehose.us-west-2.amazonaws.com"
+                );
+                assert_eq!(
+                    fh.config().compression,
+                    crate::exporters::otlp::CompressionEncoding::Zstd
+                );
+            }
+            _ => panic!("Expected Firehose exporter"),
+        }
+
+        // Fallback to AWS_DEFAULT_REGION when AWS_REGION is unset
+        env_manager.set_var("AWS_DEFAULT_REGION", "eu-west-1");
+        let exporters = get_exporters_config(&config, "production").unwrap();
+        match &exporters.traces[0] {
+            ExporterConfig::Firehose(fh) => {
+                assert_eq!(fh.config().region.to_string(), "eu-west-1");
+            }
+            _ => panic!("Expected Firehose exporter"),
+        }
+
+        // AWS_REGION takes precedence over AWS_DEFAULT_REGION
+        env_manager.set_var("AWS_REGION", "us-east-2");
+        let exporters = get_exporters_config(&config, "production").unwrap();
+        match &exporters.traces[0] {
+            ExporterConfig::Firehose(fh) => {
+                assert_eq!(fh.config().region.to_string(), "us-east-2");
+            }
+            _ => panic!("Expected Firehose exporter"),
+        }
+
+        // Explicit firehose region + custom endpoint override everything
+        config.firehose_exporter.region = Some(crate::exporters::shared::aws::Region::ApNortheast1);
+        config.firehose_exporter.endpoint = Some("http://127.0.0.1:4566".to_string());
+        let exporters = get_exporters_config(&config, "production").unwrap();
+        match &exporters.traces[0] {
+            ExporterConfig::Firehose(fh) => {
+                assert_eq!(fh.config().region.to_string(), "ap-northeast-1");
+                assert_eq!(fh.config().resolved_endpoint(), "http://127.0.0.1:4566");
+            }
+            _ => panic!("Expected Firehose exporter"),
+        }
+    }
+
+    #[test]
+    fn test_get_multi_exporter_config_firehose() {
+        let mut env_manager = EnvManager::new();
+        env_manager.set_var("ROTEL_EXPORTER_FH_STREAM_NAME", "multi-stream");
+        env_manager.set_var("ROTEL_EXPORTER_FH_REGION", "us-west-2");
+        env_manager.set_var("ROTEL_EXPORTER_FH_COMPRESSION", "gzip");
+
+        let config = AgentRun {
+            exporters_traces: Some("fh".to_string()),
+            exporters_logs: Some("fh".to_string()),
+            exporters_metrics: Some("fh".to_string()),
+            ..AgentRun::default()
+        };
+
+        let exporters =
+            get_multi_exporter_config(&config, "fh:firehose".to_string(), "production").unwrap();
+        assert_eq!(exporters.traces.len(), 1);
+        assert_eq!(exporters.logs.len(), 1);
+        assert_eq!(exporters.metrics.len(), 1);
+        match &exporters.logs[0] {
+            ExporterConfig::Firehose(fh) => {
+                assert_eq!(fh.config().stream_name, "multi-stream");
+                assert_eq!(fh.config().region.to_string(), "us-west-2");
+                assert_eq!(
+                    fh.config().compression,
+                    crate::exporters::otlp::CompressionEncoding::Gzip
+                );
+            }
+            _ => panic!("Expected Firehose exporter"),
         }
     }
 }

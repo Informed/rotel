@@ -217,46 +217,63 @@ where
                 }
 
                 let mut resp = Response::from_http(head, None);
-                while let Some(next) = body.frame().await {
-                    match next {
-                        Ok(frame) => {
-                            if frame.is_data() {
-                                let data = frame.into_data().unwrap();
-
-                                match self.decoder.decode(data, encoding.clone()) {
-                                    Ok(r) => resp = resp.with_body(r),
-                                    Err(e) => return Err(e),
+                if self.protocol == Protocol::Http {
+                    let mut collected = bytes::BytesMut::new();
+                    let mut saw_data = false;
+                    while let Some(next) = body.frame().await {
+                        match next {
+                            Ok(frame) => {
+                                if frame.is_data() {
+                                    let data = frame.into_data().unwrap();
+                                    saw_data = true;
+                                    collected.extend_from_slice(&data);
+                                } else if frame.is_trailers() {
+                                    let trailers = frame.into_trailers().unwrap();
+                                    // HTTP doesn't typically use trailers, so warn about them
+                                    warn!(
+                                        "Received unexpected trailers on HTTP client: {:?}",
+                                        trailers
+                                    );
                                 }
-                            } else if frame.is_trailers() {
-                                let trailers = frame.into_trailers().unwrap();
+                            }
+                            Err(e) => return Err(format!("failed reading response: {}", e).into()),
+                        }
+                    }
+                    if saw_data {
+                        match self.decoder.decode(collected.freeze(), encoding) {
+                            Ok(r) => resp = resp.with_body(r),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                } else {
+                    while let Some(next) = body.frame().await {
+                        match next {
+                            Ok(frame) => {
+                                if frame.is_data() {
+                                    let data = frame.into_data().unwrap();
 
-                                match self.protocol {
-                                    Protocol::Grpc => {
-                                        // gRPC expects trailers with status information
-                                        match Status::from_header_map(&trailers) {
-                                            None => {
-                                                return Err(
-                                                    "unable to parse trailer headers".into()
-                                                );
-                                            }
-                                            Some(status) => {
-                                                if status.code() != tonic::Code::Ok {
-                                                    return Ok(Response::from_grpc(status, None));
-                                                }
+                                    match self.decoder.decode(data, encoding.clone()) {
+                                        Ok(r) => resp = resp.with_body(r),
+                                        Err(e) => return Err(e),
+                                    }
+                                } else if frame.is_trailers() {
+                                    let trailers = frame.into_trailers().unwrap();
+
+                                    // gRPC expects trailers with status information
+                                    match Status::from_header_map(&trailers) {
+                                        None => {
+                                            return Err("unable to parse trailer headers".into());
+                                        }
+                                        Some(status) => {
+                                            if status.code() != tonic::Code::Ok {
+                                                return Ok(Response::from_grpc(status, None));
                                             }
                                         }
                                     }
-                                    Protocol::Http => {
-                                        // HTTP doesn't typically use trailers, so warn about them
-                                        warn!(
-                                            "Received unexpected trailers on HTTP client: {:?}",
-                                            trailers
-                                        );
-                                    }
                                 }
                             }
+                            Err(e) => return Err(format!("failed reading response: {}", e).into()),
                         }
-                        Err(e) => return Err(format!("failed reading response: {}", e).into()),
                     }
                 }
 

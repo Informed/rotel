@@ -6,6 +6,7 @@ pub mod clickhouse;
 pub mod datadog;
 #[cfg(feature = "file_exporter")]
 pub mod file;
+pub mod firehose;
 #[cfg(feature = "rdkafka")]
 pub mod kafka;
 pub mod otlp;
