@@ -480,6 +480,8 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "tokio",
+ "zstd",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -4346,6 +4348,7 @@ dependencies = [
  "url",
  "utilities",
  "wildcard",
+ "zstd",
 ]
 
 [[package]]
@@ -5236,6 +5239,7 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
+ "zstd",
 ]
 
 [[package]]

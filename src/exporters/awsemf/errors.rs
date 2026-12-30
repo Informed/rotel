@@ -62,6 +62,7 @@ impl ResponseDecode<AwsEmfResponse> for AwsEmfDecoder {
         let body = match ce {
             ContentEncoding::None => body,
             ContentEncoding::Gzip => gzip_decode(body)?,
+            ContentEncoding::Zstd => zstd_decode(body)?,
         };
 
         let payload: AwsEmfResponsePayload = match serde_json::from_slice(&body) {
@@ -118,6 +119,12 @@ fn gzip_decode(body: Bytes) -> Result<Bytes, BoxError> {
         Ok(buf) => Ok(Bytes::from(buf)),
         Err(e) => Err(format!("failed to finish gzip decode of response: {}", e).into()),
     }
+}
+
+fn zstd_decode(body: Bytes) -> Result<Bytes, BoxError> {
+    zstd::stream::decode_all(body.as_ref())
+        .map(Bytes::from)
+        .map_err(|e| format!("failed to zstd decode response: {}", e).into())
 }
 
 pub(crate) fn is_retryable_error(

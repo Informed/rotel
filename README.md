@@ -186,7 +186,7 @@ The OTLP exporter is the default, or can be explicitly selected with `--exporter
 | --otlp-exporter-endpoint               |                                |                  |
 | --otlp-exporter-protocol               | grpc                           | grpc, http       |
 | --otlp-exporter-custom-headers         |                                |                  |
-| --otlp-exporter-compression            | gzip                           | gzip, none       |
+| --otlp-exporter-compression            | gzip                           | gzip, zstd, none |
 | --otlp-exporter-authenticator          |                                | sigv4auth, basic |
 | --otlp-exporter-tls-cert-file          |                                |                  |
 | --otlp-exporter-tls-cert-pem           |                                |                  |

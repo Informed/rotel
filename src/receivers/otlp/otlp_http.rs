@@ -282,7 +282,7 @@ fn build_service(
         .layer(TraceLayer::new_for_http())
         // Limit incoming body size
         .layer(RequestBodyLimitLayer::new(MAX_BODY_SIZE))
-        // Compress responses with gzip, if accept-encoding set
+        // Compress responses with gzip or zstd, if accept-encoding set
         .layer(CompressionLayer::new())
         // Only supports protobuf content-type
         .layer(ValidateRequestHeaderLayer::custom(
@@ -497,12 +497,11 @@ async fn decode_body<H: Body>(req: Request<H>) -> Result<Bytes, StatusCode>
 where
     <H as Body>::Error: Display + Debug + Send + Sync + ToString,
 {
-    let is_gzip = req
+    let content_encoding = req
         .headers()
         .get(CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.to_lowercase() == "gzip")
-        .unwrap_or(false);
+        .map(|value| value.to_lowercase());
 
     let body_bytes = match req.collect().await {
         Ok(bytes) => bytes.to_bytes(),
@@ -518,8 +517,8 @@ where
         }
     };
 
-    let decoded_bytes = if is_gzip {
-        match decompress_gzip(&body_bytes) {
+    let decoded_bytes = match content_encoding.as_deref() {
+        Some("gzip") => match decompress_gzip(&body_bytes) {
             Ok(bytes) => bytes,
             Err(e) => {
                 if ErrorKind::InvalidData == e.kind() {
@@ -528,9 +527,18 @@ where
                 error!("Failed to decompress gzip data: {}", e);
                 return Err(StatusCode::BAD_REQUEST);
             }
-        }
-    } else {
-        body_bytes
+        },
+        Some("zstd") => match decompress_zstd(&body_bytes) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if ErrorKind::InvalidData == e.kind() {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                error!("Failed to decompress zstd data: {}", e);
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        },
+        _ => body_bytes,
     };
 
     Ok(decoded_bytes)
@@ -670,6 +678,14 @@ where
 // on the inflated size
 fn decompress_gzip(compressed: &[u8]) -> std::io::Result<Bytes> {
     let decoder = GzDecoder::new(compressed);
+    let mut decoder = decoder.restrict(MAX_BODY_SIZE as u64);
+    let mut decompressed = Vec::new();
+    decoder.read_to_end(&mut decompressed)?;
+    Ok(Bytes::from(decompressed))
+}
+
+fn decompress_zstd(compressed: &[u8]) -> std::io::Result<Bytes> {
+    let decoder = zstd::stream::read::Decoder::new(compressed)?;
     let mut decoder = decoder.restrict(MAX_BODY_SIZE as u64);
     let mut decompressed = Vec::new();
     decoder.read_to_end(&mut decompressed)?;
@@ -820,6 +836,57 @@ mod tests {
             .unwrap();
         let resp = svc.call(req).await.unwrap();
         assert_eq!(StatusCode::PAYLOAD_TOO_LARGE, resp.status());
+
+        // Inflated zstd content too long
+        let zstd_vec =
+            zstd::stream::encode_all(&large_vec[..], zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
+        let buf = Bytes::from(zstd_vec);
+        assert!(buf.len() < MAX_BODY_SIZE);
+
+        let req: Request<Full<Bytes>> = Request::builder()
+            .uri("/v1/traces")
+            .method(Method::POST)
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .header(CONTENT_ENCODING, "zstd")
+            .body(Full::new(buf))
+            .unwrap();
+        let resp = svc.call(req).await.unwrap();
+        assert_eq!(StatusCode::PAYLOAD_TOO_LARGE, resp.status());
+    }
+
+    #[tokio::test]
+    async fn valid_trace_posts_zstd() {
+        let (svc, mut trace_rx, _, _) = new_svc();
+
+        let trace_req = FakeOTLP::trace_service_request();
+        let mut buf = Vec::with_capacity(trace_req.encoded_len());
+        assert_ok!(trace_req.encode(&mut buf));
+        let compressed =
+            zstd::stream::encode_all(&buf[..], zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
+
+        let req: Request<Full<Bytes>> = Request::builder()
+            .uri("/v1/traces")
+            .method(Method::POST)
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .header(CONTENT_ENCODING, "zstd")
+            .body(Full::new(Bytes::from(compressed)))
+            .unwrap();
+        let resp = svc.call(req).await.unwrap();
+        assert_eq!(StatusCode::OK, resp.status());
+
+        let msg = trace_rx.next().await.unwrap();
+        assert_eq!(1, msg.len());
+
+        // Corrupt zstd payload returns 400 BAD_REQUEST
+        let bad_req: Request<Full<Bytes>> = Request::builder()
+            .uri("/v1/traces")
+            .method(Method::POST)
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .header(CONTENT_ENCODING, "zstd")
+            .body(Full::new(Bytes::from_static(b"not-valid-zstd")))
+            .unwrap();
+        let bad_resp = svc.call(bad_req).await.unwrap();
+        assert_eq!(StatusCode::BAD_REQUEST, bad_resp.status());
     }
 
     #[tokio::test]

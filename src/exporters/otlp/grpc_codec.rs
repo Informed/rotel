@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::exporters::http::types::ContentEncoding;
+use crate::exporters::otlp::CompressionEncoding;
 use crate::exporters::otlp::errors::ExporterError;
 use crate::telemetry::{Counter, RotelCounter};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -19,6 +21,7 @@ const GRPC_MAX_RESPONSE_SIZE: u32 = 1024 * 1024;
 /// Decode a gRPC response
 pub fn grpc_decode_body<T: prost::Message + Default>(
     body: Bytes,
+    encoding: ContentEncoding,
     failed: RotelCounter<u64>,
     count: u64,
 ) -> Result<T, ExporterError> {
@@ -30,7 +33,7 @@ pub fn grpc_decode_body<T: prost::Message + Default>(
         )));
     }
 
-    let is_gz = body.first().unwrap();
+    let is_compressed = body.first().unwrap();
     let len = u32::from_be_bytes(body.slice(1..5).as_ref().try_into().unwrap());
     if len == 0 {
         return Ok(T::default());
@@ -44,13 +47,33 @@ pub fn grpc_decode_body<T: prost::Message + Default>(
 
     let body = body.slice(5..);
 
-    if *is_gz == 0 {
+    if *is_compressed == 0 {
         match T::decode(body) {
             Ok(r) => Ok(r),
             Err(e) => {
                 failed.add(count, &[KeyValue::new("error", "grpc.decode")]);
                 Err(ExporterError::Generic(format!(
                     "failed to decode response: {}",
+                    e
+                )))
+            }
+        }
+    } else if encoding == ContentEncoding::Zstd {
+        match zstd::stream::decode_all(body.as_ref()) {
+            Ok(buf) => match T::decode(Bytes::from(buf)) {
+                Ok(r) => Ok(r),
+                Err(e) => {
+                    failed.add(count, &[KeyValue::new("error", "grpc.decode")]);
+                    Err(ExporterError::Generic(format!(
+                        "failed to decode response: {}",
+                        e
+                    )))
+                }
+            },
+            Err(e) => {
+                failed.add(count, &[KeyValue::new("error", "grpc.decode.zstd")]);
+                Err(ExporterError::Generic(format!(
+                    "failed to zstd decode response: {}",
                     e
                 )))
             }
@@ -90,7 +113,10 @@ pub fn grpc_decode_body<T: prost::Message + Default>(
 }
 
 // taken from <https://github.com/hyperium/tonic/blob/5aa8ae1fec27377cd4c2a41d309945d7e38087d0/examples/src/grpc-web/client.rs#L45-L75>
-pub fn grpc_encode_body<T>(msg: T, compress: bool) -> Result<Bytes, Box<dyn std::error::Error>>
+pub fn grpc_encode_body<T>(
+    msg: T,
+    compression: &CompressionEncoding,
+) -> Result<Bytes, Box<dyn std::error::Error>>
 where
     T: prost::Message,
 {
@@ -104,24 +130,41 @@ where
         buf.advance_mut(GRPC_HEADER_SIZE);
     }
 
-    if compress {
-        let mut uncompressed = BytesMut::with_capacity(1024);
-
-        msg.encode(&mut uncompressed).unwrap();
-
-        let mut gz = GzEncoder::new(&uncompressed[..], GZCompression::default());
-        let mut buffer = Vec::new();
-
-        // todo: Can we eliminate this extra buffer?
-        if let Err(e) = gz.read_to_end(&mut buffer) {
-            return Err(format!("unable to gzip encode buffer: {}", e).into());
+    let compressed = match compression {
+        CompressionEncoding::None => {
+            // write the message
+            msg.encode(&mut buf).unwrap();
+            false
         }
+        CompressionEncoding::Gzip => {
+            let mut uncompressed = BytesMut::with_capacity(1024);
 
-        buf.put(&buffer[..]);
-    } else {
-        // write the message
-        msg.encode(&mut buf).unwrap();
-    }
+            msg.encode(&mut uncompressed).unwrap();
+
+            let mut gz = GzEncoder::new(&uncompressed[..], GZCompression::default());
+            let mut buffer = Vec::new();
+
+            // todo: Can we eliminate this extra buffer?
+            if let Err(e) = gz.read_to_end(&mut buffer) {
+                return Err(format!("unable to gzip encode buffer: {}", e).into());
+            }
+
+            buf.put(&buffer[..]);
+            true
+        }
+        CompressionEncoding::Zstd => {
+            let mut uncompressed = BytesMut::with_capacity(1024);
+
+            msg.encode(&mut uncompressed).unwrap();
+
+            let buffer =
+                zstd::stream::encode_all(&uncompressed[..], zstd::DEFAULT_COMPRESSION_LEVEL)
+                    .map_err(|e| format!("unable to zstd encode buffer: {}", e))?;
+
+            buf.put(&buffer[..]);
+            true
+        }
+    };
 
     // now we know the size of encoded message and can write the
     // header
@@ -130,10 +173,27 @@ where
         let mut buf = &mut buf[..GRPC_HEADER_SIZE];
 
         // compression flag, 0 means "no compression"
-        buf.put_u8(compress as u8);
+        buf.put_u8(compressed as u8);
 
         buf.put_u32(len as u32);
     }
 
     Ok(buf.split_to(len + GRPC_HEADER_SIZE).freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use utilities::otlp::FakeOTLP;
+
+    #[test]
+    fn test_grpc_codec_zstd_roundtrip() {
+        let msg = FakeOTLP::trace_service_request_with_spans(1, 5);
+        let encoded = grpc_encode_body(msg.clone(), &CompressionEncoding::Zstd).unwrap();
+        assert_eq!(encoded[0], 1);
+        let decoded: ExportTraceServiceRequest =
+            grpc_decode_body(encoded, ContentEncoding::Zstd, RotelCounter::NoOpCounter, 1).unwrap();
+        assert_eq!(decoded, msg);
+    }
 }

@@ -22,6 +22,7 @@ mod clickhouse_exporter;
 mod datadog_exporter;
 #[cfg(feature = "file_exporter")]
 pub mod file_exporter;
+pub mod firehose_exporter;
 #[cfg(feature = "rdkafka")]
 mod kafka_exporter;
 mod otlp_exporter;

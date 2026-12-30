@@ -492,6 +492,28 @@ impl Agent {
                             Ok(())
                         });
                     }
+                    ExporterConfig::Firehose(cfg_builder) => {
+                        let creds_provider = AwsCredsProvider::new().await?;
+                        let builder = cfg_builder.build();
+                        let exp = builder.build_traces_exporter(
+                            trace_pipeline_out_rx,
+                            self.exporters_flush_sub.as_mut().map(|sub| sub.subscribe()),
+                            creds_provider,
+                        )?;
+
+                        let token = exporters_cancel.clone();
+                        exporters_task_set.spawn(async move {
+                            let res = exp.start(token).await;
+                            if let Err(e) = res {
+                                error!(
+                                    error = e,
+                                    exporter_type = "firehose_traces",
+                                    "AWS Firehose exporter returned from run loop with error."
+                                );
+                            }
+                            Ok(())
+                        });
+                    }
                     ExporterConfig::Blackhole => {
                         let mut exp = BlackholeExporter::new(trace_pipeline_out_rx);
 
@@ -688,6 +710,36 @@ impl Agent {
                             Ok(())
                         });
                     }
+                    ExporterConfig::Firehose(cfg_builder) => {
+                        let creds_provider = AwsCredsProvider::new().await?;
+                        let builder = cfg_builder.build();
+                        let exp = match is_internal_metrics {
+                            true => builder.build_internal_metrics_exporter(
+                                metrics_pipeline_out_rx,
+                                self.exporters_flush_sub.as_mut().map(|sub| sub.subscribe()),
+                                creds_provider,
+                            )?,
+                            false => builder.build_metrics_exporter(
+                                metrics_pipeline_out_rx,
+                                self.exporters_flush_sub.as_mut().map(|sub| sub.subscribe()),
+                                creds_provider,
+                            )?,
+                        };
+
+                        let token = exporters_cancel.clone();
+                        exporters_task_set.spawn(async move {
+                            let res = exp.start(token).await;
+                            if let Err(e) = res {
+                                error!(
+                                    error = e,
+                                    exporter_type = telemetry_type,
+                                    "AWS Firehose exporter returned from run loop with error."
+                                );
+                            }
+
+                            Ok(())
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -751,6 +803,29 @@ impl Agent {
                         let token = exporters_cancel.clone();
                         exporters_task_set.spawn(async move {
                             exp.start(token).await;
+                            Ok(())
+                        });
+                    }
+                    ExporterConfig::Firehose(cfg_builder) => {
+                        let creds_provider = AwsCredsProvider::new().await?;
+                        let builder = cfg_builder.build();
+                        let exp = builder.build_logs_exporter(
+                            logs_pipeline_out_rx,
+                            self.exporters_flush_sub.as_mut().map(|sub| sub.subscribe()),
+                            creds_provider,
+                        )?;
+
+                        let token = exporters_cancel.clone();
+                        exporters_task_set.spawn(async move {
+                            let res = exp.start(token).await;
+                            if let Err(e) = res {
+                                error!(
+                                    error = e,
+                                    exporter_type = "firehose_logs",
+                                    "AWS Firehose exporter returned from run loop with error."
+                                );
+                            }
+
                             Ok(())
                         });
                     }
